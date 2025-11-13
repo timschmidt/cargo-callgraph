@@ -1,9 +1,9 @@
 use anyhow::{anyhow, Context, Result};
-use cargo_metadata::{Metadata, MetadataCommand};
+use cargo_metadata::{MetadataCommand};
 use clap::{ArgAction, Parser};
 use lsp_types as lsp;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -80,19 +80,21 @@ impl LspProc {
             .collect();
 
         let init_params = lsp::InitializeParams {
-            process_id: None,
-            root_path: None,
-            root_uri: None, // modern servers prefer workspaceFolders
-            initialization_options: None,
-            capabilities: lsp::ClientCapabilities::default(),
-            trace: None,
-            workspace_folders: Some(wf),
-            client_info: Some(lsp::ClientInfo {
-                name: "cargo-functioncallgraph".into(),
-                version: Some("0.1".into()),
-            }),
-            locale: None,
-        };
+			process_id: None,
+			root_path: None,
+			root_uri: None,
+			initialization_options: None,
+			capabilities: lsp::ClientCapabilities::default(),
+			trace: None,
+			workspace_folders: Some(wf),
+			client_info: Some(lsp::ClientInfo {
+				name: "cargo-functioncallgraph".into(),
+				version: Some("0.1".into()),
+			}),
+			work_done_progress_params: lsp::WorkDoneProgressParams::default(), // <-- add this
+			locale: None,
+		};
+
         let init_id = this.send_request("initialize", &init_params)?;
         let init_resp: Value = this.read_response(init_id)?;
         let _init_res: lsp::InitializeResult = serde_json::from_value(init_resp)
@@ -190,6 +192,14 @@ impl NodeKey {
     }
 }
 
+// Open documents and request symbols
+#[derive(Clone)]
+struct FuncInfo {
+	uri: Url,
+	pos: lsp::Position,
+	name: String,
+}
+
 fn main() -> Result<()> {
     let opts = Opts::parse();
     if opts.verbose {
@@ -259,13 +269,6 @@ fn main() -> Result<()> {
         }
     };
 
-    // Open documents and request symbols
-    #[derive(Clone)]
-    struct FuncInfo {
-        uri: Url,
-        pos: lsp::Position,
-        name: String,
-    }
     let mut funcs: Vec<FuncInfo> = vec![];
 
     for file in &rs_files {
@@ -302,18 +305,18 @@ fn main() -> Result<()> {
         {
             collect_funcs_from_document_symbols(&symbols, &mut funcs, &uri);
         } else if let Ok(lsp::DocumentSymbolResponse::Flat(infos)) =
-            serde_json::from_value::<lsp::DocumentSymbolResponse>(ds_val)
-        {
-            for si in infos {
-                if matches!(si.kind, lsp::SymbolKind::FUNCTION | lsp::SymbolKind::METHOD) {
-                    funcs.push(FuncInfo {
-                        uri: si.location.uri.clone(),
-                        pos: si.selection_range.start,
-                        name: si.name.clone(),
-                    });
-                }
-            }
-        }
+			serde_json::from_value::<lsp::DocumentSymbolResponse>(ds_val)
+		{
+			for si in infos {
+				if matches!(si.kind, lsp::SymbolKind::FUNCTION | lsp::SymbolKind::METHOD) {
+					funcs.push(FuncInfo {
+						uri: si.location.uri.clone(),
+						pos: si.location.range.start,   // <-- changed from si.selection_range.start
+						name: si.name.clone(),
+					});
+				}
+			}
+		}
     }
 
     // 4) For each function, prepare call hierarchy and traverse outgoing calls
@@ -323,10 +326,13 @@ fn main() -> Result<()> {
     for f in &funcs {
         // prepareCallHierarchy for function definition position
         let prep = lsp::CallHierarchyPrepareParams {
-            text_document: lsp::TextDocumentIdentifier { uri: f.uri.clone() },
-            position: f.pos,
-            work_done_progress_params: Default::default(),
-        };
+			text_document_position_params: lsp::TextDocumentPositionParams {
+				text_document: lsp::TextDocumentIdentifier { uri: f.uri.clone() },
+				position: f.pos,
+			},
+			work_done_progress_params: Default::default(),
+			//partial_result_params: Default::default(),
+		};
         let id = lsp.send_request("textDocument/prepareCallHierarchy", &prep)?;
         let resp_val: Value = lsp.read_response(id)?;
         let items: Vec<lsp::CallHierarchyItem> =
@@ -348,7 +354,8 @@ fn main() -> Result<()> {
                     character: item.range.start.character,
                     name: item.name.clone(),
                 };
-                let from_id = *nodes.entry(key.clone()).or_insert_with(|| nodes.len());
+                let next_id = nodes.len();
+				let from_id = *nodes.entry(key.clone()).or_insert(next_id);
 
                 if let Some(maxd) = opts.max_depth {
                     if depth >= maxd {
@@ -377,7 +384,9 @@ fn main() -> Result<()> {
                         character: to.range.start.character,
                         name: to.name.clone(),
                     };
-                    let to_id = *nodes.entry(to_key.clone()).or_insert_with(|| nodes.len());
+                    let next_id = nodes.len();
+					let to_id = *nodes.entry(to_key.clone()).or_insert(next_id);
+
                     edges.insert((from_id, to_id));
 
                     let id_tuple = (to.uri.clone(), to.range.clone(), to.name.clone());
